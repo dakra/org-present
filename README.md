@@ -3,9 +3,9 @@
 
 This is meant to be an extremely minimalist presentation tool for
 Emacs [org-mode](http://orgmode.org/).  Simply layout your
-presentation with each slide under a top-level header, start the minor
-mode with 'org-present', and page through each slide with left/right
-keys.
+presentation with each slide under a top-level header, toggle the
+presentation with `org-present`, and page through the slides with
+PageDown/PageUp (or left/right while the buffer is read-only).
 
 ## Philosophy
 
@@ -21,42 +21,46 @@ Add something like this to your emacs config:
 (autoload 'org-present "org-present" nil t)
 ```
 
-Precise behaviour of org-present during start and quit is controlled
-from hooks. The following will enlarge text, show images, hide the
-cursor and make the buffer read-only:
+`org-present-mode-hook` runs, with the buffer widened, both when the
+presentation starts and when it ends; check `org-present-mode` to tell
+which.  The following will enlarge text, show images (Org 9.8 or
+later), hide the cursor and make the buffer read-only:
 
 ```lisp
-(eval-after-load "org-present"
-  '(progn
-     (add-hook 'org-present-mode-hook
-               (lambda ()
-                 (org-present-big)
-                 (org-display-inline-images)
-                 (org-present-hide-cursor)
-                 (org-present-read-only)))
-     (add-hook 'org-present-mode-quit-hook
-               (lambda ()
-                 (org-present-small)
-                 (org-remove-inline-images)
-                 (org-present-show-cursor)
-                 (org-present-read-write)))))
+(with-eval-after-load 'org-present
+  (add-hook 'org-present-mode-hook
+            (lambda ()
+              (if org-present-mode
+                  (progn
+                    (org-present-big)
+                    (org-present-read-only)
+                    (org-link-preview-region))
+                (org-link-preview-clear)))))
 ```
 
-Then start the minor mode with:
+Text size, read-only state and cursor, and variables set with
+`org-present-set-local`, are restored when the presentation ends.
+
+Then toggle the presentation with:
 
 ```
 M-x org-present
 ```
 
 Keys are:
-- left/right for movement
+- PageDown/PageUp for movement
+- left/right, SPC and DEL for movement while the buffer is read-only
 - C-c C-= for large txt
 - C-c C-- for small text
 - C-c C-q for quit (which will return you back to vanilla org-mode)
 - C-c < and C-c > to jump to first/last slide
-- C-c C-r for buffer read-only
-- C-c C-w for buffer read/write
+- C-c C-r for buffer read-only, hiding the cursor
+- C-c C-w for buffer read/write, showing the cursor
 - C-c C-1 for one big page showing all slides
+
+`org-present-after-navigate-functions` is called with the buffer name
+and the slide's heading after each move; `org-present-slide-position`
+returns the current slide number and the number of slides.
 
 ## Beautification
 

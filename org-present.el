@@ -1,10 +1,10 @@
-;;; org-present.el --- Minimalist presentation minor-mode for Emacs org-mode.
+;;; org-present.el --- Minimalist presentation minor-mode for Emacs org-mode  -*- lexical-binding: t; -*-
 ;;
 ;; Copyright (C) 2012 by Ric Lister
 ;;
 ;; Author: Ric Lister
 ;; Version: 0.1
-;; Package-Requires: ((org "7"))
+;; Package-Requires: ((emacs "29.1") (org "9.6"))
 ;; URL: https://github.com/rlister/org-present
 ;;
 ;; This file is not part of GNU Emacs.
@@ -29,102 +29,240 @@
 ;;
 ;; Usage:
 ;;
-;; Add the following to your emacs config:
+;; Add the following to your Emacs config:
 ;;
 ;;   (add-to-list 'load-path "~/path/to/org-present")
 ;;   (autoload 'org-present "org-present" nil t)
 ;;
 ;;   (add-hook 'org-present-mode-hook
 ;;             (lambda ()
-;;               (org-present-big)
-;;               (org-display-inline-images)))
+;;               (when org-present-mode
+;;                 (org-present-big)
+;;                 (org-present-read-only))))
 ;;
-;;   (add-hook 'org-present-mode-quit-hook
-;;             (lambda ()
-;;               (org-present-small)
-;;               (org-remove-inline-images)))
+;; Open an org-mode file with each slide under a top-level heading;
+;; text before the first one is the title slide.  `org-present'
+;; toggles the presentation.  PageDown/PageUp move forward and backward
+;; through slides; while the buffer is read-only, right/left, SPC and
+;; DEL do too.  C-c C-q quits.
 ;;
-;; Open an org-mode file with each slide under a top-level heading.
-;; Start org-present with org-present-mode, left and right keys will move forward
-;; and backward through slides. C-c C-q will quit org-present.
+;; `org-present-mode-hook' runs, with the buffer widened, both when the
+;; presentation starts and when it ends; check `org-present-mode' to
+;; tell which.  Changes made with `org-present-big',
+;; `org-present-read-only', `org-present-hide-cursor' and
+;; `org-present-set-local' are undone when the presentation ends.
 ;;
 ;; This works well with hide-mode-line (http://webonastick.com/emacs-lisp/hide-mode-line.el),
 ;; which hides the mode-line when only one frame and buffer are open.
-;;
-;; If you're on a Mac you might also want to look at the fullscreen patch here:
-;; http://cloud.github.com/downloads/typester/emacs/feature-fullscreen.patch
 
-(defvar org-present-mode-keymap (make-keymap) "org-present-mode keymap.")
+;;; Code:
 
-;; left and right page keys
-(define-key org-present-mode-keymap [right]         'org-present-next)
-(define-key org-present-mode-keymap [left]          'org-present-prev)
-(define-key org-present-mode-keymap (kbd "C-c C-=") 'org-present-big)
-(define-key org-present-mode-keymap (kbd "C-c C--") 'org-present-small)
-(define-key org-present-mode-keymap (kbd "C-c C-q") 'org-present-quit)
-(define-key org-present-mode-keymap (kbd "C-c C-r") 'org-present-read-only)
-(define-key org-present-mode-keymap (kbd "C-c C-w") 'org-present-read-write)
-(define-key org-present-mode-keymap (kbd "C-c <")   'org-present-beginning)
-(define-key org-present-mode-keymap (kbd "C-c >")   'org-present-end)
-(define-key org-present-mode-keymap (kbd "C-c C-1") 'org-present-toggle-one-big-page)
+(require 'org)
+(require 'face-remap)
 
-;; how much to scale up font size
-(defvar org-present-text-scale 5)
-(defvar org-present-cursor-cache (or cursor-type nil)
-  "Holds the user set value of cursor for `org-present-read-only'")
-(defvar org-present-overlays-list nil)
-(defvar org-present-one-big-page nil)
+(defgroup org-present nil
+  "Minimalist presentation minor mode for Org."
+  :group 'org)
 
+(defcustom org-present-text-scale 4
+  "Text scale set by `org-present-big'."
+  :type 'integer)
+
+(defcustom org-present-hide-stars-in-headings t
+  "Which stars of headings to hide during the presentation.
+The value t hides all of them, `leading' all but the last one."
+  :type '(choice (const :tag "None" nil)
+                 (const :tag "All" t)
+                 (const :tag "All but the last" leading)))
+
+(defcustom org-present-startup-folded nil
+  "Non-nil means fold each slide when navigating to it.
+Like `org-startup-folded', but for presentation mode.  Also analogous
+to introduction of slide items by effects in other presentation
+programs: i.e., if you do not want to show the whole slide at first,
+but to unfurl it slowly, set this to non-nil."
+  :type 'boolean)
+
+;;;###autoload
+(defvar org-present-after-navigate-functions nil
+  "Abnormal hook run after navigating to a new slide.
+Each function is called with the name of the presentation buffer and
+the slide's heading, or the document title on the title slide.")
+
+(defvar-local org-present-one-big-page nil
+  "Non-nil while all slides are shown at once.")
+
+(defvar-local org-present--active nil
+  "Non-nil while the buffer is set up for presenting.")
+
+(defvar-local org-present--text-scale 0
+  "Text scale of the buffer before the presentation started.")
+
+(defvar-local org-present--restriction nil
+  "Narrowing before the presentation started, as (BEG . END) markers.")
+
+(defvar-local org-present--folds nil
+  "Folded regions before the presentation started.
+As returned by `org-fold-core-get-regions' with markers.")
+
+(defconst org-present--slide-regexp "^\\* "
+  "Regexp matching the heading of a slide.")
+
+(defvar-local org-present--saved-locals nil
+  "Variables set by `org-present-set-local', with their prior state.
+Each element is (VARIABLE LOCALP . VALUE).")
+
+(defun org-present--if-read-only (command)
+  "Return COMMAND if the buffer is read-only.
+As a `menu-item' filter, this makes a key change slides only while the
+buffer is read-only and keeps its usual binding otherwise."
+  (and buffer-read-only command))
+
+(defvar-keymap org-present-mode-keymap
+  :doc "Keymap for `org-present-mode'."
+  "<next>"  #'org-present-next
+  "<prior>" #'org-present-prev
+  "<right>" '(menu-item "" org-present-next :filter org-present--if-read-only)
+  "<left>"  '(menu-item "" org-present-prev :filter org-present--if-read-only)
+  "SPC"     '(menu-item "" org-present-next :filter org-present--if-read-only)
+  "DEL"     '(menu-item "" org-present-prev :filter org-present--if-read-only)
+  "C-c C-=" #'org-present-big
+  "C-c C--" #'org-present-small
+  "C-c C-q" #'org-present-quit
+  "C-c C-r" #'org-present-read-only
+  "C-c C-w" #'org-present-read-write
+  "C-c <"   #'org-present-beginning
+  "C-c >"   #'org-present-end
+  "C-c C-1" #'org-present-toggle-one-big-page)
+
+;;;###autoload
 (define-minor-mode org-present-mode
-  "Minimalist presentation minor mode for org-mode."
-  :init-value nil
+  "Minimalist presentation minor mode for Org mode.
+Each top-level heading is a slide; text before the first one is
+the title slide.  `org-present-mode-hook' runs with the buffer
+widened, both when the presentation starts and when it ends."
   :lighter " OP"
-  :keymap org-present-mode-keymap)
+  :keymap org-present-mode-keymap
+  :after-hook (if org-present-mode
+                  (progn
+                    (org-present-narrow)
+                    (org-present-run-after-navigate-functions))
+                (org-present--restore-restriction))
+  (if org-present-mode
+      (progn
+        (unless org-present--active
+          (org-present--start))
+        (widen))
+    (when org-present--active
+      (org-present--stop)))
+  (setq org-present--active org-present-mode))
 
-(make-variable-buffer-local 'org-present-mode)
+;;;###autoload
+(defun org-present ()
+  "Toggle the presentation of the current Org buffer."
+  (interactive)
+  (org-present-mode 'toggle))
+
+(defun org-present-quit ()
+  "Quit the presentation."
+  (interactive)
+  (org-present-mode -1))
+
+(defun org-present--start ()
+  "Set up the current buffer for presenting."
+  (setq org-present--text-scale text-scale-mode-amount
+        org-present--restriction (and (buffer-narrowed-p)
+                                      (cons (copy-marker (point-min))
+                                            (copy-marker (point-max) t))))
+  (widen)
+  (setq org-present--folds (org-fold-core-get-regions :with-markers t))
+  (org-present-add-overlays)
+  (unless org-hide-emphasis-markers
+    (org-present-set-local 'org-hide-emphasis-markers t)
+    (font-lock-flush))
+  (add-hook 'change-major-mode-hook #'org-present-quit nil t))
+
+(defun org-present--stop ()
+  "Undo the set-up of `org-present--start' and `org-present-set-local'."
+  (remove-hook 'change-major-mode-hook #'org-present-quit t)
+  (widen)
+  (org-present-rm-overlays)
+  (org-fold-core-regions org-present--folds :override t :clean-markers t)
+  (setq org-present--folds nil)
+  (org-present-small)
+  (dolist (variable (mapcar #'car org-present--saved-locals))
+    (org-present--restore-local variable))
+  (font-lock-flush))
+
+(defun org-present--restore-restriction ()
+  "Narrow the buffer as it was before the presentation started."
+  (when org-present--restriction
+    (let ((beg (car org-present--restriction))
+          (end (cdr org-present--restriction)))
+      (narrow-to-region beg end)
+      (set-marker beg nil)
+      (set-marker end nil))
+    (setq org-present--restriction nil)))
+
+(defun org-present-set-local (variable value)
+  "Set VARIABLE to VALUE in this buffer until the presentation ends."
+  (unless (assq variable org-present--saved-locals)
+    (push (cons variable (cons (local-variable-p variable)
+                               (and (boundp variable)
+                                    (symbol-value variable))))
+          org-present--saved-locals))
+  (set (make-local-variable variable) value))
+
+(defun org-present--restore-local (variable)
+  "Restore VARIABLE to its value before `org-present-set-local' set it."
+  (when-let* ((saved (assq variable org-present--saved-locals)))
+    (if (cadr saved)
+        (set (make-local-variable variable) (cddr saved))
+      (kill-local-variable variable))
+    (setq org-present--saved-locals (delq saved org-present--saved-locals))))
 
 (defun org-present-top ()
-  "Jump to current top-level heading, should be safe outside a heading."
-  (unless (org-at-heading-p) (outline-previous-heading))
-  (let ((level (org-current-level)))
-    (when (and level (> level 1))
-      (outline-up-heading (- level 1) t))))
+  "Jump to the current slide's heading, or to the start of the title slide."
+  (end-of-line)
+  (unless (re-search-backward org-present--slide-regexp nil t)
+    (goto-char (point-min))))
 
 (defun org-present-next ()
   "Jump to next top-level heading."
   (interactive)
   (widen)
-  (if (org-current-level) ;inside any heading
-      (progn
-        (org-present-top)
-        (or
-         (org-get-next-sibling) ;next top-level heading
-         (org-present-top)))    ;if that was last, go back to top before narrow
-    ;; else handle title page before first heading
-    (outline-next-heading))
+  (org-present-top)
+  (end-of-line)
+  (when (re-search-forward org-present--slide-regexp nil t)
+    (goto-char (match-beginning 0)))
   (org-present-narrow)
   (org-present-run-after-navigate-functions))
 
 (defun org-present-prev ()
   "Jump to previous top-level heading."
   (interactive)
-  (if (org-current-level)
-      (progn
-        (widen)
-        (org-present-top)
-        (org-get-last-sibling)))
+  (widen)
+  (org-present-top)
+  (unless (bobp)
+    (backward-char))
   (org-present-narrow)
   (org-present-run-after-navigate-functions))
 
 (defun org-present-narrow ()
-  "Show just current page; in a heading we narrow, else show title page (before first heading)."
-  (if (org-current-level)
+  "Show just the current slide.
+In a slide, narrow to its top-level subtree, else show the title
+slide (before the first top-level heading)."
+  (setq org-present-one-big-page nil)
+  (widen)
+  (org-present-top)
+  (if (looking-at-p org-present--slide-regexp)
       (progn
         (org-narrow-to-subtree)
-        (show-all))
-    ;; else narrow to area before first heading
-    (outline-next-heading)
-    (narrow-to-region (point-min) (point))
+        (org-fold-show-all '(headings)))
+    (narrow-to-region (point-min)
+                      (if (re-search-forward org-present--slide-regexp nil t)
+                          (1- (match-beginning 0))
+                        (point-max)))
     (goto-char (point-min))))
 
 (defun org-present-beginning ()
@@ -140,44 +278,51 @@
   (interactive)
   (widen)
   (goto-char (point-max))
-  (org-present-top)
   (org-present-narrow)
   (org-present-run-after-navigate-functions))
+
+(defun org-present-slide-position ()
+  "Return the current slide's position as (INDEX . TOTAL), counting from 1.
+Text before the first top-level heading counts as the title slide."
+  (org-with-wide-buffer
+   (let ((here (point))
+         (index 0)
+         (total 0))
+     (goto-char (point-min))
+     (unless (looking-at-p org-present--slide-regexp)
+       (setq index 1 total 1))
+     (while (re-search-forward org-present--slide-regexp nil t)
+       (setq total (1+ total))
+       (when (<= (match-beginning 0) here)
+         (setq index (1+ index))))
+     (cons index total))))
 
 (defun org-present-big ()
   "Make font size larger."
   (interactive)
-  (text-scale-increase 0)
-  (text-scale-increase org-present-text-scale)) ;MAKE THIS BUFFER-LOCAL
+  (text-scale-set org-present-text-scale))
 
 (defun org-present-small ()
-  "Change font size back to original."
+  "Change font size back to what it was before the presentation."
   (interactive)
-  (text-scale-increase 0))
+  (text-scale-set org-present--text-scale))
 
 (defun org-present-add-overlay (beginning end)
-  "Create a single overlay over given region and remember it."
+  "Hide the text from BEGINNING to END during the presentation."
   (let ((overlay (make-overlay beginning end)))
-    (push overlay org-present-overlays-list)
-    (overlay-put overlay 'invisible 'org-present)))
+    (overlay-put overlay 'org-present t)
+    ;; Org takes a heading whose stars are `invisible' for a folded one.
+    (overlay-put overlay 'display "")))
 
 (defun org-present-show-option (string)
-  "Returns non-nil if string is an org-mode exporter option whose value we want to show."
+  "Return non-nil if STRING is an exporter option whose value we show."
   (save-match-data
     (string-match
      (regexp-opt '("title:" "author:" "date:" "email:"))
      string)))
 
-(defvar org-present-hide-stars-in-headings t
-  "Whether to hide the asterisk characters in headings while in presentation
-mode. If you turn this off (by setting it to nil) make sure to set
-`org-hide-emphasis-markers' non-nil, since currently `org-present''s algorithm
-for hiding emphasis markers has a bad interaction with bullets. This combo also
-makes tabs work in presentation mode as in the rest of Org mode.")
-
 (defun org-present-add-overlays ()
   "Add overlays for this mode."
-  (add-to-invisibility-spec '(org-present))
   (save-excursion
     ;; hide org-mode options starting with #+
     (goto-char (point-min))
@@ -185,70 +330,42 @@ makes tabs work in presentation mode as in the rest of Org mode.")
       (let ((end (if (org-present-show-option (match-string 2)) 2 0)))
         (org-present-add-overlay (match-beginning 1) (match-end end))))
     ;; hide stars in headings
-    (if org-present-hide-stars-in-headings
-        (progn (goto-char (point-min))
-               (while (re-search-forward "^\\(*+\\)" nil t)
-                 (org-present-add-overlay (match-beginning 1) (match-end 1)))))
-    ;; hide emphasis/verbatim markers if not already hidden by org
-    (if org-hide-emphasis-markers nil
-      ;; TODO https://github.com/rlister/org-present/issues/12
-      ;; It would be better to reuse org's own facility for this, if possible.
-      ;; However it is not obvious how to do this.
-      (progn
-        ;; hide emphasis markers
-        (goto-char (point-min))
-        (while (re-search-forward org-emph-re nil t)
-          (org-present-add-overlay (match-beginning 2) (1+ (match-beginning 2)))
-          (org-present-add-overlay (1- (match-end 2)) (match-end 2)))
-        ;; hide verbatim markers
-        (goto-char (point-min))
-        (while (re-search-forward org-verbatim-re nil t)
-          (org-present-add-overlay (match-beginning 2) (1+ (match-beginning 2)))
-          (org-present-add-overlay (1- (match-end 2)) (match-end 2)))))))
+    (when org-present-hide-stars-in-headings
+      (goto-char (point-min))
+      (while (re-search-forward
+              (if (eq org-present-hide-stars-in-headings 'leading)
+                  "^\\(\\*+\\)\\*"
+                "^\\(\\*+\\)")
+              nil t)
+        (org-present-add-overlay (match-beginning 1) (match-end 1))))))
 
 (defun org-present-rm-overlays ()
   "Remove overlays for this mode."
-  (mapc #'delete-overlay org-present-overlays-list)
-  (remove-from-invisibility-spec '(org-present)))
+  (save-restriction
+    (widen)
+    (remove-overlays nil nil 'org-present t)))
 
 (defun org-present-read-only ()
-  "Make buffer read-only."
+  "Make buffer read-only and hide the cursor."
   (interactive)
-  (setq buffer-read-only t)
-  (setq org-present-cursor-cache cursor-type
-        cursor-type nil)
-  (define-key org-present-mode-keymap (kbd "SPC") #'org-present-next))
+  (org-present-set-local 'buffer-read-only t)
+  (org-present-hide-cursor))
 
 (defun org-present-read-write ()
-  "Make buffer read/write."
+  "Make buffer read/write and show the cursor."
   (interactive)
-  (setq buffer-read-only nil)
-  (define-key org-present-mode-keymap (kbd "SPC") 'self-insert-command))
+  (org-present-set-local 'buffer-read-only nil)
+  (org-present-show-cursor))
 
 (defun org-present-hide-cursor ()
-  "Hide the cursor for current window."
+  "Hide the cursor in this buffer."
   (interactive)
-  (if cursor-type
-      (setq-local org-present-cursor-cache cursor-type
-            cursor-type nil))
-  (internal-show-cursor (selected-window) nil))
+  (org-present-set-local 'cursor-type nil))
 
 (defun org-present-show-cursor ()
-  "Show the cursor for current window."
+  "Show the cursor in this buffer as it was before it was hidden."
   (interactive)
-  (if org-present-cursor-cache
-      (setq-local cursor-type org-present-cursor-cache))
-  (internal-show-cursor (selected-window) t))
-
-;;;###autoload
-(defun org-present ()
-  "Start org presentation."
-  (interactive)
-  (setq org-present-mode t)
-  (org-present-add-overlays)
-  (run-hooks 'org-present-mode-hook)
-  (org-present-narrow)
-  (org-present-run-after-navigate-functions))
+  (org-present--restore-local 'cursor-type))
 
 (defun org-present-toggle-one-big-page ()
   "Toggle showing all pages in a buffer."
@@ -256,47 +373,18 @@ makes tabs work in presentation mode as in the rest of Org mode.")
   (if org-present-one-big-page
       (progn
         (org-present-narrow)
-        (setq-local org-present-one-big-page nil))
+        (org-present-run-after-navigate-functions))
     (widen)
-    (setq-local org-present-one-big-page t)))
-
-(defun org-present-quit ()
-  "Quit the minor-mode."
-  (interactive)
-  (org-present-small)
-  (org-present-rm-overlays)
-  (widen)
-  ;; Exit from read-only mode before exiting the minor mode
-  (when buffer-read-only
-    (org-present-read-write))
-  (run-hooks 'org-present-mode-quit-hook)
-  (setq org-present-mode nil))
-
-(defvar org-present-startup-folded nil
-  "Like `org-startup-folded', but for presentation mode. Also analogous to
-introduction of slide items by effects in other presentation programs: i.e., if
-you do not want to show the whole slide at first, but to unfurl it slowly, set
-this to non-nil.")
-
-(defvar org-present-after-navigate-functions nil
-  "Abnormal hook run after org-present navigates to a new heading.")
-
-;; courtesy Xah Lee ( http://ergoemacs.org/emacs/modernization_elisp_lib_problem.html )
-(defun org-present-trim-string (string)
-  "Remove whitespace (space, tab, emacs newline (LF, ASCII 10)) in beginning and ending of STRING."
-  (replace-regexp-in-string
-   "\\`[ \t\n]*" ""
-   (replace-regexp-in-string "[ \t\n]*\\'" "" string)))
+    (setq org-present-one-big-page t)))
 
 (defun org-present-run-after-navigate-functions ()
-  "Fold slide if `org-present-startup-folded' is non-nil.
-Run org-present-after-navigate hook, passing the name of the presentation buffer and the current heading."
-  (progn
-    (if org-present-startup-folded (org-cycle))
-    (let* ((title-text (thing-at-point 'line))
-           (safe-title-text (replace-regexp-in-string "^[ \*]" "" title-text))
-           (current-heading (org-present-trim-string safe-title-text)))
-      (run-hook-with-args 'org-present-after-navigate-functions (buffer-name) current-heading))))
+  "Fold the slide if `org-present-startup-folded' is non-nil.
+Then run `org-present-after-navigate-functions' with the buffer name
+and the slide's heading."
+  (when org-present-startup-folded (org-cycle))
+  (run-hook-with-args 'org-present-after-navigate-functions
+                      (buffer-name)
+                      (or (org-get-heading t t t t) (org-get-title) "")))
 
 (provide 'org-present)
 ;;; org-present.el ends here
